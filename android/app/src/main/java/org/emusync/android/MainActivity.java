@@ -70,7 +70,11 @@ public class MainActivity extends Activity {
   String notice(JSONObject row) {
     if (row == null) return "";
     String key = row.optString("id");
-    String uri = getPreferences(0).getString("folder:" + accountKey() + key, "");
+    String uri =
+        getPreferences(0)
+            .getString(
+                mappingKey(key, getPreferences(0).getInt("format:folder:" + accountKey() + key, 0)),
+                "");
     String previous = getPreferences(0).getString(revisionKey(key, uri), "");
     return GameLibrary.notice(row, previous);
   }
@@ -100,6 +104,43 @@ public class MainActivity extends Activity {
 
   String source;
   boolean busy;
+  Button format;
+  int mode;
+  static final String[] FORMATS = {"Standard folder", "TOTK Native", "Twin Snakes • memory card"};
+
+  void chooseFormat() {
+    if (selectedId().equals("new")) {
+      status.setText("Select a game first.");
+      return;
+    }
+    new AlertDialog.Builder(this)
+        .setTitle("Save format for this game")
+        .setItems(
+            FORMATS,
+            (dialog, index) -> {
+              if (index == mode) return;
+              mode = index;
+              getPreferences(0).edit().putInt("format:" + folderKey(), mode).apply();
+              selectFolder();
+              status.setText("Select the folder for " + FORMATS[index] + ".");
+            })
+        .show();
+  }
+
+  String mappingKey(String key, int type) {
+    return "folder:" + accountKey() + key + (type == 0 ? "" : ":mode" + type);
+  }
+
+  String modeHelp() {
+    if (mode == 1)
+      return "Close TOTK Native. Select the same parent as Saves → Save folder. Reopen the game"
+          + " after download.";
+    if (mode == 2)
+      return "Save states are session-only on Android. Use a dedicated folder with one"
+                 + " GGSEA4_A.raw, GGSPA4_A.raw or GGSJA4_A.raw. If Android blocks the game folder,"
+                 + " copy the card via USB before upload and back after download.";
+    return "";
+  }
 
   Button button(String label, Runnable action) {
     Button b = new Button(this);
@@ -185,6 +226,7 @@ public class MainActivity extends Activity {
       availability = new TextView(this);
       layout.addView(availability);
       button("+ Add game", this::addGame);
+      format = button("Save format", this::chooseFormat);
     }
     button("Select or change save folder", () -> pickFolder(null));
     path = new TextView(this);
@@ -269,7 +311,8 @@ public class MainActivity extends Activity {
         run(
             false,
             d -> {
-              new Saves(this, folder).export(getContentResolver().openOutputStream(uri, "wt"));
+              new Saves(this, folder, account == null ? 0 : mode)
+                  .export(getContentResolver().openOutputStream(uri, "wt"));
               return "Backup exported.";
             });
     } catch (Exception e) {
@@ -373,13 +416,16 @@ public class MainActivity extends Activity {
   }
 
   void selectFolder() {
+    mode = getPreferences(0).getInt("format:" + folderKey(), 0);
+    format.setText("Save format • " + FORMATS[mode]);
     showAvailability();
-    String uri = getPreferences(0).getString(folderKey(), null);
+    String uri = getPreferences(0).getString(mappingKey(selectedId(), mode), null);
     folder = uri == null ? null : Uri.parse(uri);
     path.setText(
         folder == null
             ? "Select a save folder for this game"
             : Uri.decode(folder.getLastPathSegment()));
+    if (mode != 0) path.append("\n" + modeHelp());
     getPreferences(0).edit().putString("selected:" + accountKey(), selectedId()).apply();
   }
 
@@ -521,9 +567,9 @@ public class MainActivity extends Activity {
         JSONObject row = records.getJSONObject(i);
         String key = row.getString("id");
         if (pendingTitle == null && key.equals(pendingGame)) continue;
-        if (uri.toString()
-            .equals(getPreferences(0).getString("folder:" + accountKey() + key, null)))
-          throw new IOException("That folder is already assigned to " + row.getString("b"));
+        for (int type = 0; type < FORMATS.length; type++)
+          if (uri.toString().equals(getPreferences(0).getString(mappingKey(key, type), null)))
+            throw new IOException("That folder is already assigned to " + row.getString("b"));
       }
     }
     getContentResolver().takePersistableUriPermission(uri, 3);
@@ -548,7 +594,11 @@ public class MainActivity extends Activity {
     } else {
       getPreferences(0)
           .edit()
-          .putString("folder:" + accountKey() + pendingGame, uri.toString())
+          .putString(
+              mappingKey(
+                  pendingGame,
+                  getPreferences(0).getInt("format:folder:" + accountKey() + pendingGame, 0)),
+              uri.toString())
           .apply();
       selectFolder();
     }
@@ -588,7 +638,7 @@ public class MainActivity extends Activity {
                 summary
                     + "\n"
                     + path.getText()
-                    + "\nThe destination will be backed up. Download replaces matching files only.")
+                    + "\nThe destination will be backed up. Close the game before transferring.")
             .setNeutralButton("Cancel", null);
     if (local && action != Action.DOWNLOAD)
       dialog.setPositiveButton(
@@ -619,7 +669,7 @@ public class MainActivity extends Activity {
     Drive.Item zip = drive.new Item("game-" + key + ".zip", game.isNull("lst"));
     if (drive.existingOnly && zip.id == null && !game.isNull("lst"))
       throw new IOException("Original save ZIP missing. Check SteamOS sync.");
-    Saves saves = new Saves(this, folder);
+    Saves saves = new Saves(this, folder, account == null ? 0 : mode);
     File temp = File.createTempFile("save", ".zip", getCacheDir());
     File remote = File.createTempFile("drive", ".zip", getCacheDir());
     try {
@@ -630,10 +680,12 @@ public class MainActivity extends Activity {
         try (OutputStream out = new FileOutputStream(remote)) {
           zip.read(out);
         }
+        if (mode == 2) Card.check(remote, saves.cardName);
+        if (mode == 1) TotkManifest.fromZip(remote, game.getLong("sb"), modified(game));
         cloud = SaveComparison.fingerprint(remote, game.getLong("sb"));
         if (cloud.isEmpty()) throw new IOException("Empty cloud archive");
       } else if (!game.isNull("lst")) throw new IOException("Cloud ZIP missing. Refresh first.");
-      String mapping = "folder:" + accountKey() + key;
+      String mapping = mappingKey(key, mode);
       String baseKey = "baseline:" + mapping + ":" + folder;
       String base = getPreferences(0).getString(baseKey, null);
       SaveComparison.Result result = SaveComparison.compare(local, cloud, base);
@@ -684,7 +736,7 @@ public class MainActivity extends Activity {
       boolean upload = automatic ? result == SaveComparison.Result.LOCAL : action == Action.UPLOAD;
       if (!upload) {
         if (!local.isEmpty()) backup(temp, key, "Android");
-        saves.restore(remote, game.getLong("sb"));
+        saves.restore(remote, game.getLong("sb"), driveTime);
         saves.export(new FileOutputStream(temp));
         if (!SaveComparison.fingerprint(temp, saves.bytes).equals(cloud))
           return "Downloaded files differ from Drive. Check for extra local files before"
@@ -695,7 +747,11 @@ public class MainActivity extends Activity {
             .putString(revisionKey(key, folder.toString()), game.optString("lst"))
             .apply();
         load(drive);
-        return "Downloaded " + title + " • in sync";
+        return "Downloaded "
+            + title
+            + (mode == 1
+                ? " • Open TOTK Native to import."
+                : mode == 2 ? " • Copy the card back if using a transfer folder." : " • in sync");
       }
       if (saves.bytes == 0) throw new IOException("No save data to upload");
       if (!cloud.isEmpty()) backup(remote, key, "Drive");
