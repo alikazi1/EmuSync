@@ -139,8 +139,24 @@ public class MainActivity extends Activity {
     path.setText(folder == null ? "No folder selected" : Uri.decode(folder.getLastPathSegment()));
     layout.addView(path);
     if (account != null) {
-      button("Upload saves", () -> confirm(true));
-      button("Download saves", () -> confirm(false));
+      folder = null;
+      path.setText("Loading games…");
+      games.setOnItemSelectedListener(
+          new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(
+                AdapterView<?> parent, android.view.View view, int index, long row) {
+              selectFolder();
+            }
+
+            public void onNothingSelected(AdapterView<?> parent) {
+              folder = null;
+            }
+          });
+      button("Sync", () -> begin(Action.SYNC));
+      button("Check latest save", () -> begin(Action.CHECK));
+      button("Upload saves", () -> begin(Action.UPLOAD));
+      button("Download saves", () -> begin(Action.DOWNLOAD));
+      button("Automatic backups", this::backups);
       refresh();
     }
     button(
@@ -185,9 +201,22 @@ public class MainActivity extends Activity {
       if (request == 1) {
         getContentResolver().takePersistableUriPermission(uri, data.getFlags() & 3);
         folder = uri;
-        getPreferences(0).edit().putString("folder", folder.toString()).apply();
+        getPreferences(0)
+            .edit()
+            .putString(account == null ? "folder" : folderKey(), folder.toString())
+            .apply();
         path.setText(Uri.decode(folder.getLastPathSegment()));
       }
+      if (request == 5 && exporting != null)
+        run(
+            false,
+            d -> {
+              try (InputStream in = new FileInputStream(exporting);
+                  OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                Drive.copy(in, out);
+              }
+              return "Backup exported.";
+            });
       if (request == 2)
         run(
             false,
@@ -206,6 +235,7 @@ public class MainActivity extends Activity {
 
   void run(boolean cloud, Work work) {
     busy = true;
+    if (games != null) games.setEnabled(false);
     status.setText("Working…");
     new Thread(
             () -> {
@@ -229,6 +259,7 @@ public class MainActivity extends Activity {
               runOnUiThread(
                   () -> {
                     busy = false;
+                    if (games != null) games.setEnabled(true);
                     status.setText(result);
                   });
             })
@@ -242,9 +273,13 @@ public class MainActivity extends Activity {
     for (int i = 0; i < list.length(); i++) labels[i] = list.getJSONObject(i).getString("b");
     runOnUiThread(
         () -> {
+          String last = getPreferences(0).getString("selected:" + accountKey(), "");
           records = list;
           games.setAdapter(
               new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+          for (int i = 0; i < list.length(); i++)
+            if (last.equals(list.optJSONObject(i).optString("id"))) games.setSelection(i);
+          selectFolder();
         });
     if (list.length() == 0 && !drive.existingOnly)
       return "No games visible. For existing saves, tap Connect SteamOS library.";
@@ -255,7 +290,98 @@ public class MainActivity extends Activity {
     run(true, this::load);
   }
 
-  void confirm(boolean upload) {
+  String accountKey() {
+    return account == null ? "offline" : account.getEmail() + ":";
+  }
+
+  String selectedId() {
+    JSONObject row =
+        account == null || games == null
+            ? null
+            : records.optJSONObject(games.getSelectedItemPosition());
+    return row == null ? "new" : row.optString("id");
+  }
+
+  String folderKey() {
+    return "folder:" + accountKey() + selectedId();
+  }
+
+  void selectFolder() {
+    String uri = getPreferences(0).getString(folderKey(), null);
+    folder = uri == null ? null : Uri.parse(uri);
+    path.setText(
+        folder == null
+            ? "Select a save folder for this game"
+            : Uri.decode(folder.getLastPathSegment()));
+    getPreferences(0).edit().putString("selected:" + accountKey(), selectedId()).apply();
+  }
+
+  File backupDir() {
+    return new File(getFilesDir(), "backups/" + accountKey().hashCode());
+  }
+
+  void backup(File archive, String key, String side) throws Exception {
+    File dir = backupDir();
+    if (!dir.isDirectory() && !dir.mkdirs())
+      throw new IOException("Cannot create backup directory");
+    File target = new File(dir, key + "-" + side + "-" + System.currentTimeMillis() + ".zip");
+    java.nio.file.Files.copy(archive.toPath(), target.toPath());
+  }
+
+  File exporting;
+
+  void backups() {
+    String key = selectedId() + "-";
+    File[] files =
+        backupDir().listFiles(f -> f.getName().startsWith(key) && f.getName().endsWith(".zip"));
+    if (files == null || files.length == 0) {
+      status.setText("No automatic backups for this game.");
+      return;
+    }
+    java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+    String[] labels = new String[files.length];
+    for (int i = 0; i < files.length; i++)
+      labels[i] =
+          files[i].getName().substring(key.length()).split("-")[0]
+              + " • "
+              + date(files[i].lastModified());
+    new AlertDialog.Builder(this)
+        .setTitle("Export automatic backup")
+        .setItems(
+            labels,
+            (d, i) -> {
+              exporting = files[i];
+              startActivityForResult(
+                  new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                      .setType("application/zip")
+                      .putExtra(Intent.EXTRA_TITLE, exporting.getName()),
+                  5);
+            })
+        .show();
+  }
+
+  static String date(long ms) {
+    return ms <= 0
+        ? "Unknown"
+        : java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(ms));
+  }
+
+  static long modified(JSONObject game) {
+    try {
+      return java.time.OffsetDateTime.parse(game.getString("lwt")).toInstant().toEpochMilli();
+    } catch (Exception ignored) {
+      return 0;
+    }
+  }
+
+  enum Action {
+    CHECK,
+    SYNC,
+    UPLOAD,
+    DOWNLOAD
+  }
+
+  void begin(Action action) {
     if (!ready()) return;
     int index = games.getSelectedItemPosition();
     if (index < 0) {
@@ -264,29 +390,53 @@ public class MainActivity extends Activity {
     }
     JSONObject selected = records.optJSONObject(index);
     String title = selected == null ? name.getText().toString().trim() : selected.optString("b");
-    if (selected == null && (!upload || title.isEmpty())) {
-      status.setText("Choose an existing game or enter a title to upload.");
+    if (selected == null && (action != Action.UPLOAD || title.isEmpty())) {
+      status.setText("Choose an existing game or enter a title and use Upload saves.");
       return;
     }
-    new AlertDialog.Builder(this)
-        .setTitle((upload ? "Upload " : "Download ") + title + "?")
-        .setMessage(
-            Uri.decode(folder.getLastPathSegment())
-                + "\n"
-                + (upload
-                    ? "Replace the Drive save with this folder."
-                    : "Overwrite matching local files. Other files will remain. Export a backup"
-                        + " first.")
-                + "\nLast sync: "
-                + (selected == null ? "Never" : selected.optString("lst")))
-        .setNegativeButton("Cancel", null)
-        .setPositiveButton(
-            "Continue", (d, w) -> run(true, drive -> sync(drive, selected, title, upload)))
-        .show();
+    if (selected == null) {
+      new AlertDialog.Builder(this)
+          .setTitle("Create " + title + "?")
+          .setMessage(path.getText())
+          .setNegativeButton("Cancel", null)
+          .setPositiveButton(
+              "Upload", (d, w) -> run(true, drive -> sync(drive, null, title, action, null)))
+          .show();
+    } else run(true, drive -> sync(drive, selected, title, action, null));
   }
 
-  String sync(Drive drive, JSONObject selected, String title, boolean upload) throws Exception {
-    drive.connect(upload && selected == null);
+  void choose(
+      JSONObject game,
+      String title,
+      String summary,
+      String revision,
+      Action action,
+      boolean local,
+      boolean cloud) {
+    if (isFinishing() || isDestroyed()) return;
+    AlertDialog.Builder dialog =
+        new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(
+                summary
+                    + "\n"
+                    + path.getText()
+                    + "\nThe destination will be backed up. Download replaces matching files only.")
+            .setNeutralButton("Cancel", null);
+    if (local && action != Action.DOWNLOAD)
+      dialog.setPositiveButton(
+          "Upload to Drive",
+          (d, w) -> run(true, drive -> sync(drive, game, title, Action.UPLOAD, revision)));
+    if (cloud && action != Action.UPLOAD)
+      dialog.setNegativeButton(
+          "Download to phone",
+          (d, w) -> run(true, drive -> sync(drive, game, title, Action.DOWNLOAD, revision)));
+    dialog.show();
+  }
+
+  String sync(Drive drive, JSONObject selected, String title, Action action, String approved)
+      throws Exception {
+    drive.connect(selected == null);
     Drive.Item catalog = drive.new Item("game-list.json");
     JSONObject data = catalog.list("games");
     JSONArray list = data.getJSONArray("games");
@@ -299,7 +449,7 @@ public class MainActivity extends Activity {
         JSONObject candidate = list.getJSONObject(i);
         if (candidate.getString("id").equals(selected.getString("id"))) game = candidate;
       }
-      if (game == null || !game.toString().equals(selected.toString()))
+      if (game == null || (approved != null && !game.toString().equals(selected.toString())))
         throw new IOException("Game changed. Refresh first.");
     }
     String key = game.getString("id");
@@ -309,16 +459,74 @@ public class MainActivity extends Activity {
       throw new IOException("Original save ZIP missing. Check SteamOS sync.");
     Saves saves = new Saves(this, folder);
     File temp = File.createTempFile("save", ".zip", getCacheDir());
+    File remote = File.createTempFile("drive", ".zip", getCacheDir());
     try {
-      if (!upload) {
-        try (OutputStream out = new FileOutputStream(temp)) {
+      saves.export(new FileOutputStream(temp));
+      String local = SaveComparison.fingerprint(temp, saves.bytes);
+      String cloud = "";
+      if (zip.id != null) {
+        try (OutputStream out = new FileOutputStream(remote)) {
           zip.read(out);
         }
-        saves.restore(temp, game.getLong("sb"));
-        return "Downloaded " + title;
+        cloud = SaveComparison.fingerprint(remote, game.getLong("sb"));
+        if (cloud.isEmpty()) throw new IOException("Empty cloud archive");
+      } else if (!game.isNull("lst")) throw new IOException("Cloud ZIP missing. Refresh first.");
+      String mapping = "folder:" + accountKey() + key;
+      String baseKey = "baseline:" + mapping + ":" + folder;
+      String base = getPreferences(0).getString(baseKey, null);
+      SaveComparison.Result result = SaveComparison.compare(local, cloud, base);
+      long driveTime = modified(game);
+      String summary =
+          result.message
+              + "\nAndroid: "
+              + (local.isEmpty() ? "Empty" : date(saves.latest))
+              + "\nDrive: "
+              + (cloud.isEmpty() ? "Empty" : date(driveTime));
+      if (result == SaveComparison.Result.SAME) {
+        if (local.isEmpty()) throw new IOException("No saves found");
+        getPreferences(0).edit().putString(baseKey, local).apply();
+        return summary;
       }
-      saves.export(new FileOutputStream(temp));
+      if (action == Action.UPLOAD && saves.bytes == 0)
+        throw new IOException("No save data to upload");
+      if (action == Action.DOWNLOAD && cloud.isEmpty())
+        throw new IOException("Nothing to download");
+      String revision = local + ":" + cloud + ":" + folder;
+      if (approved != null && !approved.equals(revision))
+        throw new IOException("Saves changed. Check again.");
+      boolean automatic =
+          action == Action.SYNC
+              && (result == SaveComparison.Result.LOCAL || result == SaveComparison.Result.CLOUD);
+      if (selected != null && approved == null && !automatic) {
+        if (!local.isEmpty()
+            && !cloud.isEmpty()
+            && driveTime > 0
+            && saves.latest > 0
+            && driveTime != saves.latest)
+          summary +=
+              "\nLater timestamp: "
+                  + (driveTime > saves.latest ? "Drive" : "Android")
+                  + " (copying can change dates)";
+        String info = summary;
+        boolean downloadable = !cloud.isEmpty();
+        JSONObject current = game;
+        runOnUiThread(
+            () -> choose(current, title, info, revision, action, saves.bytes > 0, downloadable));
+        return summary;
+      }
+      boolean upload = automatic ? result == SaveComparison.Result.LOCAL : action == Action.UPLOAD;
+      if (!upload) {
+        if (!local.isEmpty()) backup(temp, key, "Android");
+        saves.restore(remote, game.getLong("sb"));
+        saves.export(new FileOutputStream(temp));
+        if (!SaveComparison.fingerprint(temp, saves.bytes).equals(cloud))
+          return "Downloaded files differ from Drive. Check for extra local files before"
+                     + " uploading.";
+        getPreferences(0).edit().putString(baseKey, cloud).apply();
+        return "Downloaded " + title + " • in sync";
+      }
       if (saves.bytes == 0) throw new IOException("No save data to upload");
+      if (!cloud.isEmpty()) backup(remote, key, "Drive");
       register(drive);
       try (InputStream in = new FileInputStream(temp)) {
         zip.write(in, temp.length(), "application/zip");
@@ -334,10 +542,17 @@ public class MainActivity extends Activity {
                   .toString())
           .put("sb", saves.bytes);
       catalog.write(data);
+      getPreferences(0)
+          .edit()
+          .putString(baseKey, local)
+          .putString(mapping, folder.toString())
+          .putString("selected:" + accountKey(), key)
+          .apply();
       load(drive);
       return "Uploaded " + title;
     } finally {
       temp.delete();
+      remote.delete();
     }
   }
 
