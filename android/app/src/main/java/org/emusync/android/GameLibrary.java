@@ -1,0 +1,31 @@
+package org.emusync.android;
+
+import java.io.IOException;
+import org.json.*;
+
+final class GameLibrary {
+  static String title(JSONArray games, String input) throws Exception {
+    String text = input.trim();
+    if (text.isEmpty()) throw new IOException("Enter a game title.");
+    for (int i = 0; i < games.length(); i++) {
+      if (games.getJSONObject(i).getString("b").trim().equalsIgnoreCase(text))
+        throw new IOException("Game already listed. Select it and choose its save folder.");
+    }
+    return text;
+  }
+
+  static void append(JSONArray games, String input, String id, String source, String folder)
+      throws Exception {
+    String name = title(games, input);
+    games.put(
+        new JSONObject()
+            .put("id", id)
+            .put("b", name)
+            .put("as", false)
+            .put("sl", new JSONObject().put(source, folder))
+            .put("sb", 0)
+            .put("lst", JSONObject.NULL)
+            .put("lsf", JSONObject.NULL)
+            .put("lwt", JSONObject.NULL));
+  }
+}

@@ -99,9 +99,14 @@ final class Drive {
     String tag;
 
     Item(String name) throws Exception {
+      this(name, false);
+    }
+
+    Item(String name, boolean firstUpload) throws Exception {
       this.name = name;
       id = parent == null ? null : find(name);
-      if (existingOnly && id == null) throw new IOException("Missing SteamOS file: " + name);
+      if (existingOnly && id == null && !firstUpload)
+        throw new IOException("Missing SteamOS file: " + name);
     }
 
     void read(OutputStream out) throws Exception {

@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
   LinearLayout layout;
   Spinner games;
   JSONArray records = new JSONArray();
-  EditText name;
+
   String source;
   boolean busy;
 
@@ -71,6 +71,11 @@ public class MainActivity extends Activity {
   @Override
   public void onCreate(Bundle state) {
     super.onCreate(state);
+    if (state != null) {
+      pendingTitle = state.getString("pendingTitle");
+      pendingAccount = state.getString("pendingAccount");
+      pendingGame = state.getString("pendingGame");
+    }
     client =
         GoogleSignIn.getClient(
             this,
@@ -128,13 +133,9 @@ public class MainActivity extends Activity {
       button("Refresh Drive games", this::refresh);
       games = new Spinner(this);
       layout.addView(games);
-      name = new EditText(this);
-      name.setHint("Title for a new game");
-      if (!steamLibrary()) layout.addView(name);
+      button("+ Add game", this::addGame);
     }
-    button(
-        "Select game save folder",
-        () -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(67), 1));
+    button("Select or change save folder", () -> pickFolder(null));
     path = new TextView(this);
     path.setText(folder == null ? "No folder selected" : Uri.decode(folder.getLastPathSegment()));
     layout.addView(path);
@@ -198,15 +199,7 @@ public class MainActivity extends Activity {
       }
       if (result != RESULT_OK || data == null || data.getData() == null) return;
       Uri uri = data.getData();
-      if (request == 1) {
-        getContentResolver().takePersistableUriPermission(uri, data.getFlags() & 3);
-        folder = uri;
-        getPreferences(0)
-            .edit()
-            .putString(account == null ? "folder" : folderKey(), folder.toString())
-            .apply();
-        path.setText(Uri.decode(folder.getLastPathSegment()));
-      }
+      if (request == 1) chosenFolder(uri, data.getFlags());
       if (request == 5 && exporting != null)
         run(
             false,
@@ -268,8 +261,7 @@ public class MainActivity extends Activity {
 
   String load(Drive drive) throws Exception {
     JSONArray list = drive.new Item("game-list.json").list("games").getJSONArray("games");
-    String[] labels = new String[list.length() + (drive.existingOnly ? 0 : 1)];
-    if (!drive.existingOnly) labels[list.length()] = "Add new game";
+    String[] labels = new String[list.length()];
     for (int i = 0; i < list.length(); i++) labels[i] = list.getJSONObject(i).getString("b");
     runOnUiThread(
         () -> {
@@ -389,20 +381,120 @@ public class MainActivity extends Activity {
       return;
     }
     JSONObject selected = records.optJSONObject(index);
-    String title = selected == null ? name.getText().toString().trim() : selected.optString("b");
-    if (selected == null && (action != Action.UPLOAD || title.isEmpty())) {
-      status.setText("Choose an existing game or enter a title and use Upload saves.");
+    if (selected == null) {
+      status.setText("Add or select a game first.");
       return;
     }
-    if (selected == null) {
+    run(true, drive -> sync(drive, selected, selected.optString("b"), action, null));
+  }
+
+  String pendingTitle, pendingAccount, pendingGame;
+
+  @Override
+  protected void onSaveInstanceState(Bundle state) {
+    super.onSaveInstanceState(state);
+    state.putString("pendingTitle", pendingTitle);
+    state.putString("pendingAccount", pendingAccount);
+    state.putString("pendingGame", pendingGame);
+  }
+
+  void addGame() {
+    EditText input = new EditText(this);
+    input.setHint("Game title");
+    input.setSingleLine();
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("Add game")
+            .setMessage(
+                "Already on Drive? Select the existing game instead. New games are added to the"
+                    + " shared list without uploading saves.")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Choose folder", null)
+            .show();
+    dialog
+        .getButton(AlertDialog.BUTTON_POSITIVE)
+        .setOnClickListener(
+            v -> {
+              try {
+                String title = GameLibrary.title(records, input.getText().toString());
+                dialog.dismiss();
+                pickFolder(title);
+              } catch (Exception e) {
+                input.setError(e.getMessage());
+              }
+            });
+  }
+
+  void pickFolder(String title) {
+    if (account != null && title == null && selectedId().equals("new")) {
+      status.setText("Add or select a game first.");
+      return;
+    }
+    pendingTitle = title;
+    pendingAccount = accountKey();
+    pendingGame = selectedId();
+    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(67), 1);
+  }
+
+  void chosenFolder(Uri uri, int flags) throws Exception {
+    if (!accountKey().equals(pendingAccount))
+      throw new IOException("Account changed. Choose the folder again.");
+    if ((flags & 3) != 3) throw new IOException("Choose a folder that allows reading and writing.");
+    if (account != null) {
+      for (int i = 0; i < records.length(); i++) {
+        JSONObject row = records.getJSONObject(i);
+        String key = row.getString("id");
+        if (pendingTitle == null && key.equals(pendingGame)) continue;
+        if (uri.toString()
+            .equals(getPreferences(0).getString("folder:" + accountKey() + key, null)))
+          throw new IOException("That folder is already assigned to " + row.getString("b"));
+      }
+    }
+    getContentResolver().takePersistableUriPermission(uri, 3);
+    if (pendingTitle != null) {
+      String title = pendingTitle;
       new AlertDialog.Builder(this)
-          .setTitle("Create " + title + "?")
-          .setMessage(path.getText())
+          .setTitle("Add " + title + "?")
+          .setMessage(
+              "Save folder: "
+                  + uri.getLastPathSegment()
+                  + "\nNo files will be transferred until you sync.")
           .setNegativeButton("Cancel", null)
           .setPositiveButton(
-              "Upload", (d, w) -> run(true, drive -> sync(drive, null, title, action, null)))
+              "Add game", (d, w) -> run(true, drive -> createGame(drive, title, uri)))
           .show();
-    } else run(true, drive -> sync(drive, selected, title, action, null));
+      return;
+    }
+    if (account == null) {
+      folder = uri;
+      getPreferences(0).edit().putString("folder", uri.toString()).apply();
+      path.setText(uri.getLastPathSegment());
+    } else {
+      getPreferences(0)
+          .edit()
+          .putString("folder:" + accountKey() + pendingGame, uri.toString())
+          .apply();
+      selectFolder();
+    }
+    status.setText("Folder saved.");
+  }
+
+  String createGame(Drive drive, String title, Uri uri) throws Exception {
+    drive.connect(true);
+    Drive.Item catalog = drive.new Item("game-list.json");
+    JSONObject data = catalog.list("games");
+    String key = id();
+    GameLibrary.append(data.getJSONArray("games"), title, key, source, uri.toString());
+    register(drive);
+    catalog.write(data);
+    getPreferences(0)
+        .edit()
+        .putString("folder:" + accountKey() + key, uri.toString())
+        .putString("selected:" + accountKey(), key)
+        .apply();
+    load(drive);
+    return "Added " + title + ". Tap Sync when your save is ready.";
   }
 
   void choose(
@@ -436,26 +528,21 @@ public class MainActivity extends Activity {
 
   String sync(Drive drive, JSONObject selected, String title, Action action, String approved)
       throws Exception {
-    drive.connect(selected == null);
+
     Drive.Item catalog = drive.new Item("game-list.json");
     JSONObject data = catalog.list("games");
     JSONArray list = data.getJSONArray("games");
     JSONObject game = null;
-    if (selected == null) {
-      game = new JSONObject().put("id", id()).put("b", title).put("as", false);
-      list.put(game);
-    } else {
-      for (int i = 0; i < list.length(); i++) {
-        JSONObject candidate = list.getJSONObject(i);
-        if (candidate.getString("id").equals(selected.getString("id"))) game = candidate;
-      }
-      if (game == null || (approved != null && !game.toString().equals(selected.toString())))
-        throw new IOException("Game changed. Refresh first.");
+    for (int i = 0; i < list.length(); i++) {
+      JSONObject candidate = list.getJSONObject(i);
+      if (candidate.getString("id").equals(selected.getString("id"))) game = candidate;
     }
+    if (game == null || (approved != null && !game.toString().equals(selected.toString())))
+      throw new IOException("Game changed. Refresh first.");
     String key = game.getString("id");
     if (!key.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid game ID");
-    Drive.Item zip = drive.new Item("game-" + key + ".zip");
-    if (drive.existingOnly && zip.id == null)
+    Drive.Item zip = drive.new Item("game-" + key + ".zip", game.isNull("lst"));
+    if (drive.existingOnly && zip.id == null && !game.isNull("lst"))
       throw new IOException("Original save ZIP missing. Check SteamOS sync.");
     Saves saves = new Saves(this, folder);
     File temp = File.createTempFile("save", ".zip", getCacheDir());
@@ -483,7 +570,7 @@ public class MainActivity extends Activity {
               + "\nDrive: "
               + (cloud.isEmpty() ? "Empty" : date(driveTime));
       if (result == SaveComparison.Result.SAME) {
-        if (local.isEmpty()) throw new IOException("No saves found");
+        if (local.isEmpty()) throw new IOException("No saves yet. Save in the game first.");
         getPreferences(0).edit().putString(baseKey, local).apply();
         return summary;
       }
@@ -497,7 +584,7 @@ public class MainActivity extends Activity {
       boolean automatic =
           action == Action.SYNC
               && (result == SaveComparison.Result.LOCAL || result == SaveComparison.Result.CLOUD);
-      if (selected != null && approved == null && !automatic) {
+      if (approved == null && !automatic) {
         if (!local.isEmpty()
             && !cloud.isEmpty()
             && driveTime > 0
@@ -521,7 +608,7 @@ public class MainActivity extends Activity {
         saves.export(new FileOutputStream(temp));
         if (!SaveComparison.fingerprint(temp, saves.bytes).equals(cloud))
           return "Downloaded files differ from Drive. Check for extra local files before"
-                     + " uploading.";
+              + " uploading.";
         getPreferences(0).edit().putString(baseKey, cloud).apply();
         return "Downloaded " + title + " • in sync";
       }
