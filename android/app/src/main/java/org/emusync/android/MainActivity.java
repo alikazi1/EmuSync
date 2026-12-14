@@ -45,7 +45,54 @@ public class MainActivity extends Activity {
   GoogleSignInClient client;
   GoogleSignInAccount account;
   Uri folder;
-  TextView status, path;
+  TextView status, path, availability;
+  JSONObject deviceNames = new JSONObject();
+  boolean returning;
+
+  @Override
+  protected void onRestart() {
+    super.onRestart();
+    returning = true;
+  }
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    if (returning && account != null && !busy) refresh();
+    returning = false;
+  }
+
+  String revisionKey(String key, String uri) {
+    return "revision:" + accountKey() + key + ":" + uri;
+  }
+
+  String notice(JSONObject row) {
+    if (row == null) return "";
+    String key = row.optString("id");
+    String uri = getPreferences(0).getString("folder:" + accountKey() + key, "");
+    String previous = getPreferences(0).getString(revisionKey(key, uri), "");
+    return GameLibrary.notice(row, previous);
+  }
+
+  void showAvailability() {
+    JSONObject row = records.optJSONObject(games.getSelectedItemPosition());
+    if (row == null) {
+      availability.setText("");
+      return;
+    }
+    String text = notice(row);
+    if (!row.isNull("lst")) {
+      String device = row.optString("lsf");
+      text +=
+          " • "
+              + (source.equals(device)
+                  ? "This phone"
+                  : deviceNames.optString(device, "Other device"));
+      text += "\nSave modified: " + date(modified(row));
+    }
+    availability.setText(text);
+  }
+
   LinearLayout layout;
   Spinner games;
   JSONArray records = new JSONArray();
@@ -133,6 +180,8 @@ public class MainActivity extends Activity {
       button("Refresh Drive games", this::refresh);
       games = new Spinner(this);
       layout.addView(games);
+      availability = new TextView(this);
+      layout.addView(availability);
       button("+ Add game", this::addGame);
     }
     button("Select or change save folder", () -> pickFolder(null));
@@ -146,7 +195,10 @@ public class MainActivity extends Activity {
           new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(
                 AdapterView<?> parent, android.view.View view, int index, long row) {
+              boolean switched =
+                  !selectedId().equals(getPreferences(0).getString("selected:" + accountKey(), ""));
               selectFolder();
+              if (switched && !busy) refresh();
             }
 
             public void onNothingSelected(AdapterView<?> parent) {
@@ -182,6 +234,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
+    returning = false;
     try {
       if (request == 3 || request == 4) {
         GoogleSignInAccount signed =
@@ -261,11 +314,24 @@ public class MainActivity extends Activity {
 
   String load(Drive drive) throws Exception {
     JSONArray list = drive.new Item("game-list.json").list("games").getJSONArray("games");
+    JSONObject names = new JSONObject();
+    if (list.length() > 0) {
+      JSONArray devices =
+          drive.new Item("sync-sources.json").list("sources").getJSONArray("sources");
+      for (int i = 0; i < devices.length(); i++) {
+        JSONObject device = devices.getJSONObject(i);
+        names.put(device.getString("id"), device.optString("name", "Other device"));
+      }
+    }
     String[] labels = new String[list.length()];
-    for (int i = 0; i < list.length(); i++) labels[i] = list.getJSONObject(i).getString("b");
+    for (int i = 0; i < list.length(); i++) {
+      JSONObject row = list.getJSONObject(i);
+      labels[i] = row.getString("b") + (notice(row).startsWith("New") ? " • New save" : "");
+    }
     runOnUiThread(
         () -> {
           String last = getPreferences(0).getString("selected:" + accountKey(), "");
+          deviceNames = names;
           records = list;
           games.setAdapter(
               new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
@@ -299,6 +365,7 @@ public class MainActivity extends Activity {
   }
 
   void selectFolder() {
+    showAvailability();
     String uri = getPreferences(0).getString(folderKey(), null);
     folder = uri == null ? null : Uri.parse(uri);
     path.setText(
@@ -571,7 +638,12 @@ public class MainActivity extends Activity {
               + (cloud.isEmpty() ? "Empty" : date(driveTime));
       if (result == SaveComparison.Result.SAME) {
         if (local.isEmpty()) throw new IOException("No saves yet. Save in the game first.");
-        getPreferences(0).edit().putString(baseKey, local).apply();
+        getPreferences(0)
+            .edit()
+            .putString(baseKey, local)
+            .putString(revisionKey(key, folder.toString()), game.optString("lst"))
+            .apply();
+        load(drive);
         return summary;
       }
       if (action == Action.UPLOAD && saves.bytes == 0)
@@ -609,7 +681,12 @@ public class MainActivity extends Activity {
         if (!SaveComparison.fingerprint(temp, saves.bytes).equals(cloud))
           return "Downloaded files differ from Drive. Check for extra local files before"
               + " uploading.";
-        getPreferences(0).edit().putString(baseKey, cloud).apply();
+        getPreferences(0)
+            .edit()
+            .putString(baseKey, cloud)
+            .putString(revisionKey(key, folder.toString()), game.optString("lst"))
+            .apply();
+        load(drive);
         return "Downloaded " + title + " • in sync";
       }
       if (saves.bytes == 0) throw new IOException("No save data to upload");
@@ -631,6 +708,7 @@ public class MainActivity extends Activity {
       catalog.write(data);
       getPreferences(0)
           .edit()
+          .putString(revisionKey(key, folder.toString()), game.optString("lst"))
           .putString(baseKey, local)
           .putString(mapping, folder.toString())
           .putString("selected:" + accountKey(), key)

@@ -4,6 +4,13 @@ import java.io.IOException;
 import org.json.*;
 
 final class GameLibrary {
+  static String notice(JSONObject game, String previous) {
+    if (game.isNull("lst")) return "No cloud save yet";
+    if (previous.isEmpty()) return "Drive save available";
+    if (previous.equals(game.optString("lst"))) return "No new Drive save";
+    return "New Drive save • tap Sync to compare";
+  }
+
   static String title(JSONArray games, String input) throws Exception {
     String text = input.trim();
     if (text.isEmpty()) throw new IOException("Enter a game title.");
