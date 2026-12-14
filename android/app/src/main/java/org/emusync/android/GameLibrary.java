@@ -4,6 +4,25 @@ import java.io.IOException;
 import org.json.*;
 
 final class GameLibrary {
+  static boolean register(JSONArray list, String source, String requested, String fallback)
+      throws Exception {
+    for (int i = 0; i < list.length(); i++) {
+      JSONObject row = list.getJSONObject(i);
+      if (source.equals(row.getString("id"))) {
+        if (requested == null || requested.equals(row.optString("name"))) return false;
+        row.put("name", requested);
+        return true;
+      }
+    }
+    list.put(
+        new JSONObject()
+            .put("id", source)
+            .put("name", requested == null ? fallback : requested)
+            .put("storageProvider", 1)
+            .put("osPlatform", 0));
+    return true;
+  }
+
   static String notice(JSONObject game, String previous) {
     if (game.isNull("lst")) return "No cloud save yet";
     if (previous.isEmpty()) return "Drive save available";

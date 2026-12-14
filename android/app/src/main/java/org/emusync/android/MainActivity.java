@@ -46,6 +46,7 @@ public class MainActivity extends Activity {
   GoogleSignInAccount account;
   Uri folder;
   TextView status, path, availability;
+  Button rename;
   JSONObject deviceNames = new JSONObject();
   boolean returning;
 
@@ -86,7 +87,7 @@ public class MainActivity extends Activity {
       text +=
           " • "
               + (source.equals(device)
-                  ? "This phone"
+                  ? deviceName() + " (this device)"
                   : deviceNames.optString(device, "Other device"));
       text += "\nSave modified: " + date(modified(row));
     }
@@ -177,6 +178,7 @@ public class MainActivity extends Activity {
                       show();
                     });
           });
+      rename = button("Rename device • " + deviceName(), this::renameDevice);
       button("Refresh Drive games", this::refresh);
       games = new Spinner(this);
       layout.addView(games);
@@ -315,7 +317,7 @@ public class MainActivity extends Activity {
   String load(Drive drive) throws Exception {
     JSONArray list = drive.new Item("game-list.json").list("games").getJSONArray("games");
     JSONObject names = new JSONObject();
-    if (list.length() > 0) {
+    {
       JSONArray devices =
           drive.new Item("sync-sources.json").list("sources").getJSONArray("sources");
       for (int i = 0; i < devices.length(); i++) {
@@ -332,6 +334,12 @@ public class MainActivity extends Activity {
         () -> {
           String last = getPreferences(0).getString("selected:" + accountKey(), "");
           deviceNames = names;
+          if (names.has(source))
+            getPreferences(0)
+                .edit()
+                .putString("device:" + accountKey(), names.optString(source))
+                .apply();
+          rename.setText("Rename device • " + deviceName());
           records = list;
           games.setAdapter(
               new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
@@ -721,18 +729,57 @@ public class MainActivity extends Activity {
     }
   }
 
+  String deviceName() {
+    return getPreferences(0).getString("device:" + accountKey(), "Android");
+  }
+
+  void renameDevice() {
+    EditText input = new EditText(this);
+    input.setSingleLine();
+    input.setText(deviceName());
+    input.selectAll();
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("Name this device")
+            .setMessage("This name appears in your shared EmuSync device list.")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save", null)
+            .show();
+    dialog
+        .getButton(AlertDialog.BUTTON_POSITIVE)
+        .setOnClickListener(
+            v -> {
+              String value = input.getText().toString().trim();
+              if (value.isEmpty() || value.length() > 64) {
+                input.setError("Use 1–64 characters.");
+                return;
+              }
+              dialog.dismiss();
+              run(
+                  true,
+                  drive -> {
+                    drive.connect(true);
+                    register(drive, value);
+                    getPreferences(0).edit().putString("device:" + accountKey(), value).apply();
+                    runOnUiThread(
+                        () -> {
+                          rename.setText("Rename device • " + value);
+                          showAvailability();
+                        });
+                    return "Device name saved.";
+                  });
+            });
+  }
+
   void register(Drive drive) throws Exception {
+    register(drive, null);
+  }
+
+  void register(Drive drive, String requested) throws Exception {
     Drive.Item devices = drive.new Item("sync-sources.json");
     JSONObject data = devices.list("sources");
-    JSONArray list = data.getJSONArray("sources");
-    for (int i = 0; i < list.length(); i++)
-      if (source.equals(list.getJSONObject(i).getString("id"))) return;
-    list.put(
-        new JSONObject()
-            .put("id", source)
-            .put("name", "Android")
-            .put("storageProvider", 1)
-            .put("osPlatform", 0));
-    devices.write(data);
+    if (GameLibrary.register(data.getJSONArray("sources"), source, requested, deviceName()))
+      devices.write(data);
   }
 }

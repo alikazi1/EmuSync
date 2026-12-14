@@ -8,6 +8,19 @@ import org.junit.Test;
 
 public class GameLibraryTest {
   @Test
+  public void renameKeepsDeviceIdAndOtherSources() throws Exception {
+    JSONArray list = new JSONArray();
+    GameLibrary.register(list, "deck", "Steam Deck", "");
+    GameLibrary.register(list, "phone", null, "Android");
+    assertTrue(GameLibrary.register(list, "phone", "Pixel", "Android"));
+    assertFalse(GameLibrary.register(list, "phone", null, "Android"));
+    assertEquals(2, list.length());
+    assertEquals("Steam Deck", list.getJSONObject(0).getString("name"));
+    assertEquals("phone", list.getJSONObject(1).getString("id"));
+    assertEquals("Pixel", list.getJSONObject(1).getString("name"));
+  }
+
+  @Test
   public void detectsCloudUpdatesPerGame() throws Exception {
     JSONObject row = new JSONObject();
     assertEquals("No cloud save yet", GameLibrary.notice(row, ""));
