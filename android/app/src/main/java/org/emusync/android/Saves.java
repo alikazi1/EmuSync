@@ -28,6 +28,7 @@ final class Saves {
   void export(OutputStream out) throws IOException {
     bytes = latest = 0;
     try (ZipOutputStream zip = new ZipOutputStream(out)) {
+      latest = root.lastModified();
       walk(root, "", zip);
     }
   }
@@ -50,11 +51,11 @@ final class Saves {
     for (DocumentFile f : children) {
       String name = f.getName();
       if (name == null || parts(name).length != 1) throw new IOException("Invalid file name");
+      latest = Math.max(latest, f.lastModified());
       if (f.isDirectory()) {
         walk(f, prefix + name + "/", zip);
         continue;
       }
-      latest = Math.max(latest, f.lastModified());
       zip.putNextEntry(new ZipEntry(prefix + name));
       try (InputStream in = resolver.openInputStream(f.getUri())) {
         if (in == null) throw new IOException("Cannot open " + name);

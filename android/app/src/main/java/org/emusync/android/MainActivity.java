@@ -18,7 +18,7 @@ public class MainActivity extends Activity {
   GoogleSignInClient client;
   GoogleSignInAccount account;
   Uri folder;
-  TextView status;
+  TextView status, path;
   LinearLayout layout;
   Spinner games;
   JSONArray records = new JSONArray();
@@ -100,7 +100,7 @@ public class MainActivity extends Activity {
     button(
         "Select game save folder",
         () -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(67), 1));
-    TextView path = new TextView(this);
+    path = new TextView(this);
     path.setText(folder == null ? "No folder selected" : Uri.decode(folder.getLastPathSegment()));
     layout.addView(path);
     if (account != null) {
@@ -148,7 +148,7 @@ public class MainActivity extends Activity {
         getContentResolver().takePersistableUriPermission(uri, data.getFlags() & 3);
         folder = uri;
         getPreferences(0).edit().putString("folder", folder.toString()).apply();
-        show();
+        path.setText(Uri.decode(folder.getLastPathSegment()));
       }
       if (request == 2)
         run(
