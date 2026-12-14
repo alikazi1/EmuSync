@@ -10,7 +10,10 @@ final class Drive {
   private final String token;
   private String parent;
 
-  Drive(String token) {
+  final boolean existingOnly;
+
+  Drive(String token, boolean existingOnly) {
+    this.existingOnly = existingOnly;
     this.token = token;
   }
 
@@ -62,7 +65,7 @@ final class Drive {
 
   private String find(String name) throws Exception {
     String q =
-        "trashed=false and name='"
+        "trashed=false and 'me' in owners and name='"
             + name
             + "' and "
             + (parent == null
@@ -78,6 +81,9 @@ final class Drive {
   void connect(boolean create) throws Exception {
     if (parent != null) return;
     parent = find("EmuSync_Data");
+    if (parent == null && existingOnly)
+      throw new IOException(
+          "No EmuSync_Data folder owned by this account. Check your SteamOS account.");
     if (parent == null && create)
       parent =
           json(
@@ -95,6 +101,7 @@ final class Drive {
     Item(String name) throws Exception {
       this.name = name;
       id = parent == null ? null : find(name);
+      if (existingOnly && id == null) throw new IOException("Missing SteamOS file: " + name);
     }
 
     void read(OutputStream out) throws Exception {

@@ -15,6 +15,33 @@ import org.json.*;
 
 public class MainActivity extends Activity {
   static final Scope DRIVE = new Scope("https://www.googleapis.com/auth/drive.file");
+  static final Scope FULL = new Scope("https://www.googleapis.com/auth/drive");
+
+  boolean steamLibrary() {
+    return account != null && GoogleSignIn.hasPermissions(account, FULL);
+  }
+
+  void requestLibrary() {
+    new AlertDialog.Builder(this)
+        .setTitle("Connect SteamOS library")
+        .setMessage(
+            "To read and update saves created by another Google project, Google requires permission"
+                + " to view, edit and delete all Drive files. EmuSync will look for your"
+                + " EmuSync_Data folder. Choose the same account you use on SteamOS.")
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton(
+            "Continue",
+            (dialog, which) -> {
+              GoogleSignInOptions options =
+                  new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                      .requestEmail()
+                      .requestScopes(DRIVE, FULL)
+                      .build();
+              startActivityForResult(GoogleSignIn.getClient(this, options).getSignInIntent(), 4);
+            })
+        .show();
+  }
+
   GoogleSignInClient client;
   GoogleSignInAccount account;
   Uri folder;
@@ -56,7 +83,8 @@ public class MainActivity extends Activity {
     String saved = getPreferences(0).getString("folder", null);
     if (saved != null) folder = Uri.parse(saved);
     account = GoogleSignIn.getLastSignedInAccount(this);
-    if (account != null && !GoogleSignIn.hasPermissions(account, DRIVE)) account = null;
+    if (account != null && !steamLibrary() && !GoogleSignIn.hasPermissions(account, DRIVE))
+      account = null;
     show();
   }
 
@@ -70,9 +98,16 @@ public class MainActivity extends Activity {
     TextView title = new TextView(this);
     title.setTextSize(24);
     title.setText("EmuSync");
+
+    android.graphics.drawable.Drawable logo = getDrawable(R.drawable.emusync);
+    int size = (int) (44 * getResources().getDisplayMetrics().density);
+    logo.setBounds(0, 0, size, size);
+    title.setCompoundDrawables(logo, null, null, null);
+    title.setCompoundDrawablePadding(size / 4);
     layout.addView(title);
     status = new TextView(this);
     layout.addView(status);
+    if (!steamLibrary()) button("Connect SteamOS library", this::requestLibrary);
     if (account == null)
       button("Connect Google Drive", () -> startActivityForResult(client.getSignInIntent(), 3));
     else {
@@ -95,7 +130,7 @@ public class MainActivity extends Activity {
       layout.addView(games);
       name = new EditText(this);
       name.setHint("Title for a new game");
-      layout.addView(name);
+      if (!steamLibrary()) layout.addView(name);
     }
     button(
         "Select game save folder",
@@ -131,14 +166,17 @@ public class MainActivity extends Activity {
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
     try {
-      if (request == 3) {
-        account =
+      if (request == 3 || request == 4) {
+        GoogleSignInAccount signed =
             GoogleSignIn.getSignedInAccountFromIntent(data)
                 .getResult(com.google.android.gms.common.api.ApiException.class);
-        if (!GoogleSignIn.hasPermissions(account, DRIVE)) {
-          account = null;
+        if (request == 4 && !GoogleSignIn.hasPermissions(signed, FULL))
+          throw new IOException("Allow full Drive access to find SteamOS saves.");
+        if (!GoogleSignIn.hasPermissions(signed, DRIVE)
+            && !GoogleSignIn.hasPermissions(signed, FULL)) {
           throw new IOException("Drive permission required");
         }
+        account = signed;
         show();
         return;
       }
@@ -177,8 +215,10 @@ public class MainActivity extends Activity {
                 if (cloud) {
                   String token =
                       GoogleAuthUtil.getToken(
-                          this, account.getAccount(), "oauth2:" + DRIVE.getScopeUri());
-                  drive = new Drive(token);
+                          this,
+                          account.getAccount(),
+                          "oauth2:" + (steamLibrary() ? FULL : DRIVE).getScopeUri());
+                  drive = new Drive(token, steamLibrary());
                   drive.connect(false);
                 }
                 message = work.execute(drive);
@@ -197,8 +237,8 @@ public class MainActivity extends Activity {
 
   String load(Drive drive) throws Exception {
     JSONArray list = drive.new Item("game-list.json").list("games").getJSONArray("games");
-    String[] labels = new String[list.length() + 1];
-    labels[list.length()] = "Add new game";
+    String[] labels = new String[list.length() + (drive.existingOnly ? 0 : 1)];
+    if (!drive.existingOnly) labels[list.length()] = "Add new game";
     for (int i = 0; i < list.length(); i++) labels[i] = list.getJSONObject(i).getString("b");
     runOnUiThread(
         () -> {
@@ -206,7 +246,9 @@ public class MainActivity extends Activity {
           games.setAdapter(
               new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
         });
-    return list.length() + " games in Drive";
+    if (list.length() == 0 && !drive.existingOnly)
+      return "No games visible. For existing saves, tap Connect SteamOS library.";
+    return list.length() + (drive.existingOnly ? " games in SteamOS library" : " games in Drive");
   }
 
   void refresh() {
@@ -234,7 +276,7 @@ public class MainActivity extends Activity {
                 + (upload
                     ? "Replace the Drive save with this folder."
                     : "Overwrite matching local files. Other files will remain. Export a backup"
-                          + " first.")
+                        + " first.")
                 + "\nLast sync: "
                 + (selected == null ? "Never" : selected.optString("lst")))
         .setNegativeButton("Cancel", null)
@@ -244,7 +286,7 @@ public class MainActivity extends Activity {
   }
 
   String sync(Drive drive, JSONObject selected, String title, boolean upload) throws Exception {
-    drive.connect(upload);
+    drive.connect(upload && selected == null);
     Drive.Item catalog = drive.new Item("game-list.json");
     JSONObject data = catalog.list("games");
     JSONArray list = data.getJSONArray("games");
@@ -263,6 +305,8 @@ public class MainActivity extends Activity {
     String key = game.getString("id");
     if (!key.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid game ID");
     Drive.Item zip = drive.new Item("game-" + key + ".zip");
+    if (drive.existingOnly && zip.id == null)
+      throw new IOException("Original save ZIP missing. Check SteamOS sync.");
     Saves saves = new Saves(this, folder);
     File temp = File.createTempFile("save", ".zip", getCacheDir());
     try {
