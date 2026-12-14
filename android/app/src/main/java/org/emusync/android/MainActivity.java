@@ -1,33 +1,314 @@
 package org.emusync.android;
-import android.app.Activity;
-import android.os.Bundle;
+
+import android.app.*;
 import android.content.Intent;
 import android.net.Uri;
-import android.provider.DocumentsContract;
-import android.database.Cursor;
+import android.os.Bundle;
 import android.widget.*;
+import com.google.android.gms.auth.*;
+import com.google.android.gms.auth.api.signin.*;
+import com.google.android.gms.common.api.Scope;
 import java.io.*;
-import java.util.zip.*;
+import java.time.Instant;
+import java.util.UUID;
+import org.json.*;
+
 public class MainActivity extends Activity {
- Uri folder; TextView status; Button backup;
- @Override public void onCreate(Bundle b){super.onCreate(b);
- LinearLayout l=new LinearLayout(this); l.setOrientation(1); l.setPadding(32,64,32,32);
- status=new TextView(this); status.setText("EmuSync Android • Alpha\nLocal ZIP backup only. Cloud sync is not implemented.");
- l.addView(status);
- Button pick=new Button(this);pick.setText("Select game save folder");l.addView(pick);
- pick.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(67),1));
- backup=new Button(this);backup.setText("Export ZIP backup");l.addView(backup);backup.setEnabled(false);
- backup.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"game-backup.zip"),2));
- String saved=getPreferences(0).getString("folder",null);if(saved!=null){folder=Uri.parse(saved);backup.setEnabled(true);status.setText("Selected: "+folder+"\nLocal backup only");}
- setContentView(l);}
- @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;
- if(request==1){folder=data.getData();try{getContentResolver().takePersistableUriPermission(folder,data.getFlags() & 3);getPreferences(0).edit().putString("folder",folder.toString()).apply();backup.setEnabled(true);status.setText("Selected: "+folder);}catch(Exception e){status.setText(e.toString());}}
- if(request==2&&folder!=null){Uri source=folder,target=data.getData();backup.setEnabled(false);new Thread(()->{String msg;try(OutputStream out=getContentResolver().openOutputStream(target,"wt");ZipOutputStream zip=new ZipOutputStream(out)){walk(source,DocumentsContract.getTreeDocumentId(source),"",zip);msg="ZIP exported. Not yet EmuSync cloud compatible.";}catch(Exception e){msg="Backup failed: "+e;}String finalMsg=msg;runOnUiThread(()->{status.setText(finalMsg);backup.setEnabled(true);});}).start();}}
- void walk(Uri tree,String id,String prefix,ZipOutputStream zip)throws IOException{
- Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,id);
- try(Cursor c=getContentResolver().query(children,new String[]{"document_id","_display_name","mime_type"},null,null,null)){
- if(c==null)throw new IOException("Cannot read folder");
- while(c.moveToNext()){String child=c.getString(0),name=c.getString(1),mime=c.getString(2);if(name==null||name.contains("/")||name.contains("\\")||name.equals("..")||name.equals("."))throw new IOException("Unsafe filename");
- if(DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)){zip.putNextEntry(new ZipEntry(prefix+name+"/"));zip.closeEntry();walk(tree,child,prefix+name+"/",zip);}
- else{zip.putNextEntry(new ZipEntry(prefix+name));try(InputStream in=getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree,child))){if(in==null)throw new IOException("Cannot open file");byte[] buf=new byte[65536];int n;while((n=in.read(buf))!=-1)zip.write(buf,0,n);}zip.closeEntry();}}}}
+  static final Scope DRIVE = new Scope("https://www.googleapis.com/auth/drive.file");
+  GoogleSignInClient client;
+  GoogleSignInAccount account;
+  Uri folder;
+  TextView status;
+  LinearLayout layout;
+  Spinner games;
+  JSONArray records = new JSONArray();
+  EditText name;
+  String source;
+  boolean busy;
+
+  Button button(String label, Runnable action) {
+    Button b = new Button(this);
+    b.setText(label);
+    layout.addView(b);
+    b.setOnClickListener(
+        v -> {
+          if (!busy) action.run();
+        });
+    return b;
+  }
+
+  static String id() {
+    return UUID.randomUUID().toString().replace("-", "");
+  }
+
+  @Override
+  public void onCreate(Bundle state) {
+    super.onCreate(state);
+    client =
+        GoogleSignIn.getClient(
+            this,
+            new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                .requestEmail()
+                .requestScopes(DRIVE)
+                .build());
+    source = getPreferences(0).getString("source", id());
+    getPreferences(0).edit().putString("source", source).apply();
+    String saved = getPreferences(0).getString("folder", null);
+    if (saved != null) folder = Uri.parse(saved);
+    account = GoogleSignIn.getLastSignedInAccount(this);
+    if (account != null && !GoogleSignIn.hasPermissions(account, DRIVE)) account = null;
+    show();
+  }
+
+  void show() {
+    ScrollView scroll = new ScrollView(this);
+    layout = new LinearLayout(this);
+    layout.setOrientation(1);
+    layout.setPadding(40, 96, 40, 64);
+    scroll.addView(layout);
+    setContentView(scroll);
+    TextView title = new TextView(this);
+    title.setTextSize(24);
+    title.setText("EmuSync");
+    layout.addView(title);
+    status = new TextView(this);
+    layout.addView(status);
+    if (account == null)
+      button("Connect Google Drive", () -> startActivityForResult(client.getSignInIntent(), 3));
+    else {
+      button(
+          "Sign out • " + account.getEmail(),
+          () -> {
+            busy = true;
+            client
+                .signOut()
+                .addOnCompleteListener(
+                    t -> {
+                      busy = false;
+                      account = null;
+                      records = new JSONArray();
+                      show();
+                    });
+          });
+      button("Refresh Drive games", this::refresh);
+      games = new Spinner(this);
+      layout.addView(games);
+      name = new EditText(this);
+      name.setHint("Title for a new game");
+      layout.addView(name);
+    }
+    button(
+        "Select game save folder",
+        () -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(67), 1));
+    TextView path = new TextView(this);
+    path.setText(folder == null ? "No folder selected" : Uri.decode(folder.getLastPathSegment()));
+    layout.addView(path);
+    if (account != null) {
+      button("Upload saves", () -> confirm(true));
+      button("Download saves", () -> confirm(false));
+      refresh();
+    }
+    button(
+        "Export ZIP backup",
+        () -> {
+          if (ready())
+            startActivityForResult(
+                new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .setType("application/zip")
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(Intent.EXTRA_TITLE, "game-backup.zip"),
+                2);
+        });
+  }
+
+  boolean ready() {
+    if (folder != null) return true;
+    status.setText("Select a save folder first.");
+    return false;
+  }
+
+  @Override
+  protected void onActivityResult(int request, int result, Intent data) {
+    super.onActivityResult(request, result, data);
+    try {
+      if (request == 3) {
+        account =
+            GoogleSignIn.getSignedInAccountFromIntent(data)
+                .getResult(com.google.android.gms.common.api.ApiException.class);
+        if (!GoogleSignIn.hasPermissions(account, DRIVE)) {
+          account = null;
+          throw new IOException("Drive permission required");
+        }
+        show();
+        return;
+      }
+      if (result != RESULT_OK || data == null || data.getData() == null) return;
+      Uri uri = data.getData();
+      if (request == 1) {
+        getContentResolver().takePersistableUriPermission(uri, data.getFlags() & 3);
+        folder = uri;
+        getPreferences(0).edit().putString("folder", folder.toString()).apply();
+        show();
+      }
+      if (request == 2)
+        run(
+            false,
+            d -> {
+              new Saves(this, folder).export(getContentResolver().openOutputStream(uri, "wt"));
+              return "Backup exported.";
+            });
+    } catch (Exception e) {
+      status.setText("Could not complete request: " + e.getMessage());
+    }
+  }
+
+  interface Work {
+    String execute(Drive drive) throws Exception;
+  }
+
+  void run(boolean cloud, Work work) {
+    busy = true;
+    status.setText("Working…");
+    new Thread(
+            () -> {
+              String message;
+              try {
+                Drive drive = null;
+                if (cloud) {
+                  String token =
+                      GoogleAuthUtil.getToken(
+                          this, account.getAccount(), "oauth2:" + DRIVE.getScopeUri());
+                  drive = new Drive(token);
+                  drive.connect(false);
+                }
+                message = work.execute(drive);
+              } catch (Exception e) {
+                message = "Failed: " + e.getMessage();
+              }
+              String result = message;
+              runOnUiThread(
+                  () -> {
+                    busy = false;
+                    status.setText(result);
+                  });
+            })
+        .start();
+  }
+
+  String load(Drive drive) throws Exception {
+    JSONArray list = drive.new Item("game-list.json").list("games").getJSONArray("games");
+    String[] labels = new String[list.length() + 1];
+    labels[list.length()] = "Add new game";
+    for (int i = 0; i < list.length(); i++) labels[i] = list.getJSONObject(i).getString("b");
+    runOnUiThread(
+        () -> {
+          records = list;
+          games.setAdapter(
+              new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+        });
+    return list.length() + " games in Drive";
+  }
+
+  void refresh() {
+    run(true, this::load);
+  }
+
+  void confirm(boolean upload) {
+    if (!ready()) return;
+    int index = games.getSelectedItemPosition();
+    if (index < 0) {
+      status.setText("Refresh Drive first.");
+      return;
+    }
+    JSONObject selected = records.optJSONObject(index);
+    String title = selected == null ? name.getText().toString().trim() : selected.optString("b");
+    if (selected == null && (!upload || title.isEmpty())) {
+      status.setText("Choose an existing game or enter a title to upload.");
+      return;
+    }
+    new AlertDialog.Builder(this)
+        .setTitle((upload ? "Upload " : "Download ") + title + "?")
+        .setMessage(
+            Uri.decode(folder.getLastPathSegment())
+                + "\n"
+                + (upload
+                    ? "Replace the Drive save with this folder."
+                    : "Overwrite matching local files. Other files will remain. Export a backup"
+                          + " first.")
+                + "\nLast sync: "
+                + (selected == null ? "Never" : selected.optString("lst")))
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton(
+            "Continue", (d, w) -> run(true, drive -> sync(drive, selected, title, upload)))
+        .show();
+  }
+
+  String sync(Drive drive, JSONObject selected, String title, boolean upload) throws Exception {
+    drive.connect(upload);
+    Drive.Item catalog = drive.new Item("game-list.json");
+    JSONObject data = catalog.list("games");
+    JSONArray list = data.getJSONArray("games");
+    JSONObject game = null;
+    if (selected == null) {
+      game = new JSONObject().put("id", id()).put("b", title).put("as", false);
+      list.put(game);
+    } else {
+      for (int i = 0; i < list.length(); i++) {
+        JSONObject candidate = list.getJSONObject(i);
+        if (candidate.getString("id").equals(selected.getString("id"))) game = candidate;
+      }
+      if (game == null || !game.toString().equals(selected.toString()))
+        throw new IOException("Game changed. Refresh first.");
+    }
+    String key = game.getString("id");
+    if (!key.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid game ID");
+    Drive.Item zip = drive.new Item("game-" + key + ".zip");
+    Saves saves = new Saves(this, folder);
+    File temp = File.createTempFile("save", ".zip", getCacheDir());
+    try {
+      if (!upload) {
+        try (OutputStream out = new FileOutputStream(temp)) {
+          zip.read(out);
+        }
+        saves.restore(temp, game.getLong("sb"));
+        return "Downloaded " + title;
+      }
+      saves.export(new FileOutputStream(temp));
+      if (saves.bytes == 0) throw new IOException("No save data to upload");
+      register(drive);
+      try (InputStream in = new FileInputStream(temp)) {
+        zip.write(in, temp.length(), "application/zip");
+      }
+      JSONObject locations = game.optJSONObject("sl");
+      if (locations == null) locations = new JSONObject();
+      game.put("sl", locations.put(source, folder.toString()))
+          .put("lsf", source)
+          .put("lst", Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS).toString())
+          .put(
+              "lwt",
+              Instant.ofEpochMilli(saves.latest == 0 ? System.currentTimeMillis() : saves.latest)
+                  .toString())
+          .put("sb", saves.bytes);
+      catalog.write(data);
+      load(drive);
+      return "Uploaded " + title;
+    } finally {
+      temp.delete();
+    }
+  }
+
+  void register(Drive drive) throws Exception {
+    Drive.Item devices = drive.new Item("sync-sources.json");
+    JSONObject data = devices.list("sources");
+    JSONArray list = data.getJSONArray("sources");
+    for (int i = 0; i < list.length(); i++)
+      if (source.equals(list.getJSONObject(i).getString("id"))) return;
+    list.put(
+        new JSONObject()
+            .put("id", source)
+            .put("name", "Android")
+            .put("storageProvider", 1)
+            .put("osPlatform", 0));
+    devices.write(data);
+  }
 }
